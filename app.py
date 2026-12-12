@@ -1,7 +1,9 @@
 import json
 import re
+import secrets
 from datetime import datetime
-from typing import Tuple
+from typing import Dict, Optional, Tuple
+from urllib.parse import urlencode
 
 import requests
 import streamlit as st
@@ -65,6 +67,29 @@ CUSTOM_CSS = """
         border: 1px solid #fad2cf;
     }
 
+    /* LinkedIn Connect Button */
+    .li-connect-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        background-color: #0a66c2;
+        color: #ffffff !important;
+        text-decoration: none !important;
+        font-weight: 600;
+        font-size: 0.9rem;
+        padding: 10px 18px;
+        border-radius: 6px;
+        border: none;
+        width: 100%;
+        text-align: center;
+        transition: background-color 0.2s ease;
+    }
+    .li-connect-btn:hover {
+        background-color: #004182;
+        color: #ffffff !important;
+    }
+
     /* Native LinkedIn Feed Preview Card */
     .li-card {
         background-color: #ffffff;
@@ -92,6 +117,12 @@ CUSTOM_CSS = """
         align-items: center;
         justify-content: center;
         font-size: 1.1rem;
+        overflow: hidden;
+    }
+    .li-avatar img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
     }
     .li-author-name {
         font-weight: 600;
@@ -127,71 +158,7 @@ st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
 
 # ==============================================================================
-# 2. UNICODE & LINKEDIN NATIVE FORMATTING ENGINE
-# ==============================================================================
-BOLD_MAP = str.maketrans(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
-    "𝗔𝗕𝗖𝗗𝗘𝗙𝗚𝗛𝗜𝗝𝗞𝗟𝗠𝗡𝗢𝗣𝗤𝗥𝗦𝗧𝗨𝗩𝗪𝗫𝗬𝗭𝗮𝗯𝗰𝗱𝗲𝗳𝗴𝗵𝗶𝗷𝗸𝗹𝗺𝗻𝗼𝗽𝗾𝗿𝘀𝘁𝘂𝘃𝘄𝘅𝘆𝘇𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵",
-)
-
-ITALIC_MAP = str.maketrans(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
-    "𝘈𝘉𝘊𝘋𝘌𝘍𝘎𝘏𝘐𝘑𝘒𝘓𝘔𝘕𝘖𝘗𝘘𝘙𝘚𝘛𝘜𝘝𝘞𝘟𝘠𝘡𝘢𝘣𝘤𝘥𝘦𝘧𝘨𝘩𝘪𝘫𝘬𝘭𝘮𝘯𝘰𝘱𝘲𝘳𝘴𝘵𝘶𝘷𝘸𝘹𝘺𝘻",
-)
-
-
-def to_unicode_bold(text: str) -> str:
-    """Converts standard ASCII alphanumeric characters to Mathematical Sans-Serif Bold."""
-    return text.translate(BOLD_MAP)
-
-
-def to_unicode_italic(text: str) -> str:
-    """Converts standard ASCII alphabetic characters to Mathematical Sans-Serif Italic."""
-    return text.translate(ITALIC_MAP)
-
-
-def format_for_linkedin_native(raw_text: str) -> str:
-    """
-    Converts Markdown syntax (**bold**, *italic*, markdown bullets) into
-    LinkedIn-native Unicode typography and clean scannable spacing.
-    """
-    if not raw_text:
-        return ""
-
-    # Convert **bold** to Unicode Bold
-    formatted = re.sub(
-        r"\*\*(.+?)\*\*",
-        lambda m: to_unicode_bold(m.group(1)),
-        raw_text,
-    )
-
-    # Convert *italic* to Unicode Italic
-    formatted = re.sub(
-        r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)",
-        lambda m: to_unicode_italic(m.group(1)),
-        formatted,
-    )
-
-    # Normalize markdown bullets (- or *) at line starts to clean Unicode bullets
-    formatted = re.sub(r"(?m)^[\-\*]\s+", "• ", formatted)
-
-    # Normalize excessive newlines (max 2 consecutive newlines)
-    formatted = re.sub(r"\n{3,}", "\n\n", formatted)
-
-    return formatted.strip()
-
-
-def sanitize_linkedin_little_text(text: str) -> str:
-    """
-    Guardrail: Removes control characters and ensures clean UTF-8 payload safety
-    for LinkedIn's REST /rest/posts commentary field.
-    """
-    cleaned = "".join(ch for ch in text if ch in ("\n", "\t") or ord(ch) >= 32)
-    return cleaned.strip()
-
-
-# ==============================================================================
-# 3. SECRETS & SESSION STATE INITIALIZATION
+# 2. SECRETS & SESSION STATE INITIALIZATION
 # ==============================================================================
 def get_secret_safe(key: str, default: str = "") -> str:
     """Safely fetches secrets from st.secrets without raising KeyError."""
@@ -205,10 +172,14 @@ def init_session_state() -> None:
     defaults = {
         "draft_post": "",
         "saved_collections": [],
+        "linkedin_token": get_secret_safe("LINKEDIN_ACCESS_TOKEN"),
+        "linkedin_urn": get_secret_safe("LINKEDIN_PERSON_URN"),
         "author_name": get_secret_safe("LINKEDIN_AUTHOR_NAME", "Your Name"),
         "author_headline": get_secret_safe(
             "LINKEDIN_AUTHOR_HEADLINE", "Full-Stack Engineer | AI Builder"
         ),
+        "author_picture": "",
+        "oauth_state": secrets.token_urlsafe(16),
         "last_published_id": None,
     }
     for key, value in defaults.items():
@@ -220,35 +191,208 @@ init_session_state()
 
 
 # ==============================================================================
-# 4. DEVELOPER CONFIGURATION SIDEBAR & GUARDRAILS
+# 3. LINKEDIN OAUTH 2.0 (3-LEGGED AUTH FLOW)
+# ==============================================================================
+LI_CLIENT_ID = get_secret_safe("LINKEDIN_CLIENT_ID")
+LI_CLIENT_SECRET = get_secret_safe("LINKEDIN_CLIENT_SECRET")
+LI_REDIRECT_URI = get_secret_safe(
+    "LINKEDIN_REDIRECT_URI", "http://localhost:8501"
+)
+
+
+def build_linkedin_auth_url(client_id: str, redirect_uri: str, state: str) -> str:
+    """Builds the official LinkedIn OAuth 2.0 authorization URL."""
+    params = {
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "state": state,
+        "scope": "openid profile email w_member_social",
+    }
+    return f"https://www.linkedin.com/oauth/v2/authorization?{urlencode(params)}"
+
+
+def exchange_code_for_token(
+    code: str, client_id: str, client_secret: str, redirect_uri: str
+) -> Tuple[bool, str]:
+    """Exchanges the temporary OAuth authorization code for an Access Token."""
+    token_url = "https://www.linkedin.com/oauth/v2/accessToken"
+    payload = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": redirect_uri,
+        "client_id": client_id,
+        "client_secret": client_secret,
+    }
+    headers = {"Content-Type": "application/x-www-form-urlencoded"}
+
+    try:
+        resp = requests.post(token_url, data=payload, headers=headers, timeout=15)
+        data = resp.json()
+        if resp.status_code == 200 and "access_token" in data:
+            return True, data["access_token"]
+        return False, data.get("error_description", "Failed to retrieve access token.")
+    except Exception as e:
+        return False, f"OAuth token exchange error: {str(e)}"
+
+
+def fetch_linkedin_profile(access_token: str) -> Tuple[bool, Dict[str, str]]:
+    """Fetches the authenticated user's Person URN, Name, and Avatar via OpenID userinfo."""
+    url = "https://api.linkedin.com/v2/userinfo"
+    headers = {"Authorization": f"Bearer {access_token}"}
+    try:
+        resp = requests.get(url, headers=headers, timeout=15)
+        if resp.status_code == 200:
+            info = resp.json()
+            sub = info.get("sub", "")
+            return True, {
+                "urn": f"urn:li:person:{sub}" if sub else "",
+                "name": info.get("name", "LinkedIn Member"),
+                "picture": info.get("picture", ""),
+            }
+        return False, {"error": f"Profile fetch failed ({resp.status_code}): {resp.text}"}
+    except Exception as e:
+        return False, {"error": str(e)}
+
+
+# Automatically intercept LinkedIn OAuth redirect callback (?code=...)
+query_params = st.query_params
+if "code" in query_params:
+    auth_code = query_params["code"]
+    # Clear query params immediately so a page reload doesn't reuse an expired code
+    st.query_params.clear()
+
+    if LI_CLIENT_ID and LI_CLIENT_SECRET:
+        with st.spinner("Connecting your LinkedIn account..."):
+            ok_token, token_or_err = exchange_code_for_token(
+                code=auth_code,
+                client_id=LI_CLIENT_ID,
+                client_secret=LI_CLIENT_SECRET,
+                redirect_uri=LI_REDIRECT_URI,
+            )
+            if ok_token:
+                st.session_state.linkedin_token = token_or_err
+                ok_prof, prof_data = fetch_linkedin_profile(token_or_err)
+                if ok_prof and prof_data.get("urn"):
+                    st.session_state.linkedin_urn = prof_data["urn"]
+                    st.session_state.author_name = prof_data["name"]
+                    st.session_state.author_picture = prof_data.get("picture", "")
+                    st.toast(
+                        f"Connected as {prof_data['name']}!", icon="✅"
+                    )
+                else:
+                    st.error(
+                        prof_data.get("error", "Connected token, but could not fetch Person URN.")
+                    )
+            else:
+                st.error(f"LinkedIn Connection Failed: {token_or_err}")
+    else:
+        st.error(
+            "OAuth callback received, but `LINKEDIN_CLIENT_ID` or `LINKEDIN_CLIENT_SECRET` is missing in `secrets.toml`."
+        )
+
+
+# ==============================================================================
+# 4. UNICODE & LINKEDIN NATIVE FORMATTING ENGINE
+# ==============================================================================
+BOLD_MAP = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+    "𝗔𝗕𝗖𝗗𝗘𝗙𝗚𝗛𝗜𝗝𝗞𝗟𝗠𝗡𝗢𝗣𝗤𝗥𝗦𝗧𝗨𝗩𝗪𝗫𝗬𝗭𝗮𝗯𝗰𝗱𝗲𝗳𝗴𝗵𝗶𝗷𝗸𝗹𝗺𝗻𝗼𝗽𝗾𝗿𝘀𝘁𝘂𝘃𝘄𝘅𝘆𝘇𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵",
+)
+
+ITALIC_MAP = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    "𝘈𝘉𝘊𝘋𝘌𝘍𝘎𝘏𝘐𝘑𝘒𝘓𝘔𝘕𝘖𝘗𝘘𝘙𝘚𝘛𝘜𝘝𝘞𝘟𝘠𝘡𝘢𝘣𝘤𝘥𝘦𝘧𝘨𝘩𝘪𝘫𝘬𝘭𝘮𝘯𝘰𝘱𝘲𝘳𝘴𝘵𝘶𝘷𝘸𝘹𝘺𝘻",
+)
+
+
+def to_unicode_bold(text: str) -> str:
+    return text.translate(BOLD_MAP)
+
+
+def to_unicode_italic(text: str) -> str:
+    return text.translate(ITALIC_MAP)
+
+
+def format_for_linkedin_native(raw_text: str) -> str:
+    if not raw_text:
+        return ""
+    formatted = re.sub(
+        r"\*\*(.+?)\*\*", lambda m: to_unicode_bold(m.group(1)), raw_text
+    )
+    formatted = re.sub(
+        r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)",
+        lambda m: to_unicode_italic(m.group(1)),
+        formatted,
+    )
+    formatted = re.sub(r"(?m)^[\-\*]\s+", "• ", formatted)
+    formatted = re.sub(r"\n{3,}", "\n\n", formatted)
+    return formatted.strip()
+
+
+def sanitize_linkedin_little_text(text: str) -> str:
+    cleaned = "".join(ch for ch in text if ch in ("\n", "\t") or ord(ch) >= 32)
+    return cleaned.strip()
+
+
+# ==============================================================================
+# 5. DEVELOPER CONFIGURATION SIDEBAR & ACCOUNT CONNECTION
 # ==============================================================================
 with st.sidebar:
+    st.header("🔗 LinkedIn Account Connection")
+
+    li_connected = bool(
+        st.session_state.linkedin_token
+        and st.session_state.linkedin_urn.startswith("urn:li:person:")
+    )
+
+    if li_connected:
+        st.success(f"Connected: **{st.session_state.author_name}**")
+        st.caption(f"URN: `{st.session_state.linkedin_urn}`")
+        if st.button("Disconnect LinkedIn Account", use_container_width=True):
+            st.session_state.linkedin_token = ""
+            st.session_state.linkedin_urn = ""
+            st.session_state.author_picture = ""
+            st.rerun()
+    else:
+        if LI_CLIENT_ID and LI_CLIENT_SECRET:
+            oauth_url = build_linkedin_auth_url(
+                LI_CLIENT_ID, LI_REDIRECT_URI, st.session_state.oauth_state
+            )
+            st.markdown(
+                f'<a href="{oauth_url}" target="_self" class="li-connect-btn">🔗 Connect with LinkedIn</a>',
+                unsafe_allow_html=True,
+            )
+            st.caption("Authorizes `openid`, `profile`, and `w_member_social`.")
+        else:
+            st.warning(
+                "Add `LINKEDIN_CLIENT_ID` & `LINKEDIN_CLIENT_SECRET` to `secrets.toml` to enable 1-click OAuth sign-in."
+            )
+
+    with st.expander("Manual Credential Override", expanded=False):
+        manual_token = st.text_input(
+            "LinkedIn Access Token",
+            value=st.session_state.linkedin_token,
+            type="password",
+        )
+        manual_urn = st.text_input(
+            "LinkedIn Person URN",
+            value=st.session_state.linkedin_urn,
+            placeholder="urn:li:person:XXXXXXXXXX",
+        )
+        if manual_token != st.session_state.linkedin_token:
+            st.session_state.linkedin_token = manual_token
+        if manual_urn != st.session_state.linkedin_urn:
+            st.session_state.linkedin_urn = manual_urn
+
+    st.divider()
     st.header("⚙️ Developer Configuration")
-    st.caption("Override secrets or tune generation guardrails.")
 
     groq_api_key = st.text_input(
         "Groq API Key",
         value=get_secret_safe("GROQ_API_KEY"),
         type="password",
-        help="Loaded from st.secrets['GROQ_API_KEY'] by default.",
     )
-
-    linkedin_token = st.text_input(
-        "LinkedIn Access Token",
-        value=get_secret_safe("LINKEDIN_ACCESS_TOKEN"),
-        type="password",
-        help="OAuth 2.0 token with 'w_member_social' scope.",
-    )
-
-    linkedin_urn = st.text_input(
-        "LinkedIn Person URN",
-        value=get_secret_safe("LINKEDIN_PERSON_URN"),
-        placeholder="urn:li:person:XXXXXXXXXX",
-        help="Your LinkedIn member URN (e.g., urn:li:person:abc123XYZ).",
-    )
-
-    st.divider()
-    st.subheader("🧠 Model Parameters")
 
     model_choice = st.selectbox(
         "Groq Model",
@@ -259,7 +403,6 @@ with st.sidebar:
             "llama-3.1-8b-instant",
         ],
         index=0,
-        help="Defaults to openai/gpt-oss-120b (120B open-weight model on Groq).",
     )
 
     temperature = st.slider(
@@ -281,10 +424,13 @@ with st.sidebar:
 
 
 # ==============================================================================
-# 5. TOP STICKY NAVIGATION / COLLECTION BAR
+# 6. TOP STICKY NAVIGATION / COLLECTION BAR
 # ==============================================================================
 groq_connected = bool(groq_api_key and groq_api_key.startswith("gsk_"))
-li_connected = bool(linkedin_token and linkedin_urn.startswith("urn:li:person:"))
+li_connected = bool(
+    st.session_state.linkedin_token
+    and st.session_state.linkedin_urn.startswith("urn:li:person:")
+)
 
 groq_badge = (
     '<span class="badge-ok">● Groq API Ready</span>'
@@ -292,9 +438,9 @@ groq_badge = (
     else '<span class="badge-warn">● Groq Key Missing</span>'
 )
 li_badge = (
-    '<span class="badge-ok">● LinkedIn OAuth Connected</span>'
+    f'<span class="badge-ok">● LinkedIn: {st.session_state.author_name}</span>'
     if li_connected
-    else '<span class="badge-warn">● LinkedIn Credentials Missing</span>'
+    else '<span class="badge-warn">● LinkedIn Not Connected</span>'
 )
 
 st.markdown(
@@ -303,7 +449,7 @@ st.markdown(
         <div class="brand-title">
             <span>💼 LinkedIn Post Agent</span>
             <span style="font-size:0.75rem; font-weight:500; color:#555; background:#f0f2f6; padding:2px 8px; border-radius:6px;">
-                Model: openai/gpt-oss-120b
+                Model: {model_choice}
             </span>
         </div>
         <div class="status-group">
@@ -317,7 +463,7 @@ st.markdown(
 
 
 # ==============================================================================
-# 6. GROQ AI GENERATION ENGINE
+# 7. GROQ AI GENERATION ENGINE
 # ==============================================================================
 def generate_linkedin_post(
     api_key: str,
@@ -331,7 +477,6 @@ def generate_linkedin_post(
     cta_style: str,
     length_mode: str,
 ) -> Tuple[bool, str]:
-    """Generates a high-converting LinkedIn post using Groq Python SDK."""
     if not api_key:
         return False, "Groq API key is missing. Configure it in secrets.toml or the sidebar."
 
@@ -392,7 +537,7 @@ def generate_linkedin_post(
 
 
 # ==============================================================================
-# 7. LINKEDIN REST API PUBLISHER
+# 8. LINKEDIN REST API PUBLISHER
 # ==============================================================================
 def publish_to_linkedin(
     access_token: str,
@@ -400,9 +545,6 @@ def publish_to_linkedin(
     post_text: str,
     visibility: str = "PUBLIC",
 ) -> Tuple[bool, str]:
-    """
-    Publishes a text post directly to LinkedIn using the modern /rest/posts API.
-    """
     if not access_token or not person_urn:
         return False, "Missing LinkedIn Access Token or Person URN."
 
@@ -416,7 +558,7 @@ def publish_to_linkedin(
     if len(sanitized_text) > 3000:
         return (
             False,
-            f"Post exceeds LinkedIn's 3,000-character limit ({len(sanitized_text)} chars). Please trim it slightly.",
+            f"Post exceeds LinkedIn's 3,000-character limit ({len(sanitized_text)} chars).",
         )
 
     url = "https://api.linkedin.com/rest/posts"
@@ -469,7 +611,7 @@ def publish_to_linkedin(
 
 
 # ==============================================================================
-# 8. MAIN APPLICATION WORKSPACE (2-COLUMN LAYOUT)
+# 9. MAIN APPLICATION WORKSPACE (2-COLUMN LAYOUT)
 # ==============================================================================
 col_left, col_right = st.columns([1.05, 1.15], gap="large")
 
@@ -643,6 +785,11 @@ with col_right:
         initials = "".join(
             [p[0].upper() for p in st.session_state.author_name.split()[:2]]
         ) or "LI"
+        avatar_html = (
+            f'<img src="{st.session_state.author_picture}" alt="Avatar" />'
+            if st.session_state.author_picture
+            else initials
+        )
         preview_body = (
             edited_post.replace("<", "&lt;").replace(">", "&gt;")
             if edited_post.strip()
@@ -653,7 +800,7 @@ with col_right:
             f"""
             <div class="li-card">
                 <div class="li-header">
-                    <div class="li-avatar">{initials}</div>
+                    <div class="li-avatar">{avatar_html}</div>
                     <div>
                         <div class="li-author-name">{st.session_state.author_name}</div>
                         <div class="li-author-sub">{st.session_state.author_headline}</div>
@@ -673,40 +820,56 @@ with col_right:
         )
 
     with tab_publish:
-        visibility_choice = st.radio(
-            "Post Visibility",
-            options=["PUBLIC", "CONNECTIONS"],
-            horizontal=True,
-            help="PUBLIC makes the post visible to everyone on LinkedIn.",
-        )
-
-        publish_disabled = not (li_connected and edited_post.strip() and char_count <= 3000)
-
         if not li_connected:
-            st.info(
-                "Configure `LINKEDIN_ACCESS_TOKEN` and `LINKEDIN_PERSON_URN` in the sidebar or `secrets.toml` to enable one-click publishing."
+            st.warning("Your LinkedIn account is not connected yet.")
+            if LI_CLIENT_ID and LI_CLIENT_SECRET:
+                oauth_url = build_linkedin_auth_url(
+                    LI_CLIENT_ID, LI_REDIRECT_URI, st.session_state.oauth_state
+                )
+                st.markdown(
+                    f'<a href="{oauth_url}" target="_self" class="li-connect-btn">🔗 Connect LinkedIn Account to Publish</a>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.info(
+                    "Configure `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET`, and `LINKEDIN_REDIRECT_URI` in `secrets.toml` (or paste a manual token in the sidebar)."
+                )
+        else:
+            st.success(
+                f"Ready to publish as **{st.session_state.author_name}** (`{st.session_state.linkedin_urn}`)"
             )
 
-        if st.button(
-            "🚀 Publish Directly to LinkedIn",
-            type="primary",
-            disabled=publish_disabled,
-            use_container_width=True,
-        ):
-            with st.spinner("Publishing post via LinkedIn REST API..."):
-                ok, pub_result = publish_to_linkedin(
-                    access_token=linkedin_token,
-                    person_urn=linkedin_urn,
-                    post_text=edited_post,
-                    visibility=visibility_choice,
-                )
-                if ok:
-                    st.session_state.last_published_id = pub_result
-                    st.toast("Successfully published to LinkedIn!", icon="🎉")
-                    st.success(f"**Published!** Post URN: `{pub_result}`")
-                    if pub_result.startswith("urn:li:share:") or pub_result.startswith("urn:li:ugcPost:"):
-                        st.markdown(
-                            f"🔗 [View Post on LinkedIn](https://www.linkedin.com/feed/update/{pub_result}/)"
-                        )
-                else:
-                    st.error(pub_result)
+            visibility_choice = st.radio(
+                "Post Visibility",
+                options=["PUBLIC", "CONNECTIONS"],
+                horizontal=True,
+                help="PUBLIC makes the post visible to everyone on LinkedIn.",
+            )
+
+            publish_disabled = not (edited_post.strip() and char_count <= 3000)
+
+            if st.button(
+                "🚀 Publish Directly to LinkedIn",
+                type="primary",
+                disabled=publish_disabled,
+                use_container_width=True,
+            ):
+                with st.spinner("Publishing post via LinkedIn REST API..."):
+                    ok, pub_result = publish_to_linkedin(
+                        access_token=st.session_state.linkedin_token,
+                        person_urn=st.session_state.linkedin_urn,
+                        post_text=edited_post,
+                        visibility=visibility_choice,
+                    )
+                    if ok:
+                        st.session_state.last_published_id = pub_result
+                        st.toast("Successfully published to LinkedIn!", icon="🎉")
+                        st.success(f"**Published!** Post URN: `{pub_result}`")
+                        if pub_result.startswith("urn:li:share:") or pub_result.startswith(
+                            "urn:li:ugcPost:"
+                        ):
+                            st.markdown(
+                                f"🔗 [View Post on LinkedIn](https://www.linkedin.com/feed/update/{pub_result}/)"
+                            )
+                    else:
+                        st.error(pub_result)
