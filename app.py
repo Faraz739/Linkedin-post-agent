@@ -827,7 +827,7 @@ with col_right:
                     LI_CLIENT_ID, LI_REDIRECT_URI, st.session_state.oauth_state
                 )
                 st.markdown(
-                    f'<a href="{oauth_url}" target="_self" class="li-connect-btn">🔗 Connect LinkedIn Account to Publish</a>',
+                   f'<a href="{oauth_url}" target="_blank" rel="noopener noreferrer" class="li-connect-btn">🔗 Connect LinkedIn Account to Publish</a>',
                     unsafe_allow_html=True,
                 )
             else:
